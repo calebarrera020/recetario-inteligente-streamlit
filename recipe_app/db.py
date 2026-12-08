@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -18,20 +18,30 @@ def ensure_storage() -> None:
     IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _normalize_database_url(url: str) -> str:
+    """Acepta los formatos que suelen dar Neon y otros proveedores."""
+    url = url.strip()
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
 def resolve_database_url() -> str:
     database_url = os.getenv("DATABASE_URL", "").strip()
     if database_url:
-        return database_url
+        return _normalize_database_url(database_url)
 
     try:
         import streamlit as st
 
         if "DATABASE_URL" in st.secrets:
-            return str(st.secrets["DATABASE_URL"]).strip()
+            return _normalize_database_url(str(st.secrets["DATABASE_URL"]))
         if "database_url" in st.secrets:
-            return str(st.secrets["database_url"]).strip()
+            return _normalize_database_url(str(st.secrets["database_url"]))
         if "database" in st.secrets and "url" in st.secrets["database"]:
-            return str(st.secrets["database"]["url"]).strip()
+            return _normalize_database_url(str(st.secrets["database"]["url"]))
     except Exception:
         pass
 
@@ -43,7 +53,19 @@ def resolve_database_url() -> str:
 def get_engine():
     database_url = resolve_database_url()
     connect_args = {"check_same_thread": False} if database_url.startswith("sqlite") else {}
-    return create_engine(database_url, future=True, pool_pre_ping=True, connect_args=connect_args)
+    engine = create_engine(database_url, future=True, pool_pre_ping=True, connect_args=connect_args)
+    if database_url.startswith("sqlite"):
+        # Sin esto, SQLite ignora ON DELETE CASCADE y las recetas borradas dejan filas huerfanas.
+        event.listen(engine, "connect", _enable_sqlite_foreign_keys)
+    return engine
+
+
+def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA foreign_keys = ON")
+    finally:
+        cursor.close()
 
 
 def is_postgres() -> bool:
@@ -81,6 +103,10 @@ def ensure_recipe_image_columns(connection) -> None:
         connection.execute(text("ALTER TABLE recipe_images ADD COLUMN mime_type TEXT DEFAULT ''"))
     if "image_data_base64" not in columns:
         connection.execute(text("ALTER TABLE recipe_images ADD COLUMN image_data_base64 TEXT DEFAULT ''"))
+    if "thumb_data_base64" not in columns:
+        # Columna nueva y opcional: las fotos viejas siguen intactas y solo se
+        # agrega una miniatura para que los listados sean mucho mas livianos.
+        connection.execute(text("ALTER TABLE recipe_images ADD COLUMN thumb_data_base64 TEXT DEFAULT ''"))
 
 
 def init_db() -> None:
@@ -122,6 +148,7 @@ def init_db() -> None:
             original_name TEXT NOT NULL,
             mime_type TEXT DEFAULT '',
             image_data_base64 TEXT DEFAULT '',
+            thumb_data_base64 TEXT DEFAULT '',
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
 
@@ -166,6 +193,7 @@ def init_db() -> None:
             original_name TEXT NOT NULL,
             mime_type TEXT DEFAULT '',
             image_data_base64 TEXT DEFAULT '',
+            thumb_data_base64 TEXT DEFAULT '',
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
 

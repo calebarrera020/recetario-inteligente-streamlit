@@ -1,23 +1,26 @@
 from __future__ import annotations
 
 import base64
+import html
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
+from recipe_app.db import init_db
 from recipe_app.services import (
     RecipePayload,
+    backfill_image_thumbs,
+    build_backup_zip,
     clean_ingredients,
     clean_steps,
     create_recipe,
     delete_recipe,
-    get_all_known_ingredients,
-    get_categories,
-    get_dashboard_stats,
     get_pantry_suggestions,
     get_recipe,
-    list_recipes,
+    list_recipes_with_details,
+    set_favorite,
     update_recipe,
 )
 
@@ -26,6 +29,32 @@ st.set_page_config(
     layout="centered",
     initial_sidebar_state="collapsed",
 )
+
+
+def esc(value) -> str:
+    """Escapa texto escrito por el usuario antes de meterlo en HTML."""
+    return html.escape(str(value if value is not None else ""))
+
+
+def esc_multiline(value) -> str:
+    return esc(value).replace("\n", "<br>")
+
+
+@st.cache_resource
+def bootstrap_database() -> str:
+    """Crea el esquema una sola vez por proceso (tambien en un despliegue nuevo)."""
+    init_db()
+    return "listo"
+
+
+try:
+    bootstrap_database()
+except Exception:  # noqa: BLE001
+    st.error(
+        "No se pudo conectar con la base de datos. Revisa la variable DATABASE_URL "
+        "en los secretos de Streamlit Cloud."
+    )
+    st.stop()
 
 
 def apply_theme(theme_name: str) -> None:
@@ -407,6 +436,25 @@ def apply_theme(theme_name: str) -> None:
                 border-radius: 18px;
                 background: rgba(255,255,255,0.06);
             }}
+            div[data-testid="stButton"] > button {{
+                transition: transform 0.15s ease, box-shadow 0.15s ease;
+            }}
+            div[data-testid="stButton"] > button:hover {{
+                transform: translateY(-1px);
+                box-shadow: 0 6px 16px rgba(120, 80, 160, 0.2);
+            }}
+            div[data-testid="stImage"] img {{
+                border-radius: 18px;
+            }}
+            [data-testid="stPills"] button {{
+                transition: background 0.15s ease, color 0.15s ease;
+            }}
+            @media (prefers-reduced-motion: reduce) {{
+                *, *::before, *::after {{
+                    transition: none !important;
+                    animation: none !important;
+                }}
+            }}
             @media (max-width: 520px) {{
                 .main .block-container {{
                     padding-left: 0.42rem;
@@ -545,6 +593,8 @@ def payload_from_editor(widget_prefix: str, ingredient_rows: list[dict], step_ro
 
 
 def render_editor(widget_prefix: str, defaults: dict) -> tuple[list[dict], list[str], list]:
+    difficulties = ["Facil", "Media", "Dificil"]
+    current_difficulty = defaults["difficulty"] if defaults["difficulty"] in difficulties else "Media"
     st.text_input("Nombre de la receta", key=f"{widget_prefix}_recipe_name", value=defaults["name"])
     col1, col2 = st.columns(2)
     with col1:
@@ -552,9 +602,9 @@ def render_editor(widget_prefix: str, defaults: dict) -> tuple[list[dict], list[
     with col2:
         st.selectbox(
             "Dificultad",
-            ["Facil", "Media", "Dificil"],
+            difficulties,
             key=f"{widget_prefix}_recipe_difficulty",
-            index=["Facil", "Media", "Dificil"].index(defaults["difficulty"]),
+            index=difficulties.index(current_difficulty),
         )
     col3, col4 = st.columns(2)
     with col3:
@@ -610,12 +660,17 @@ def recipe_image_or_placeholder(recipe: dict, key: str) -> None:
     if recipe["images"]:
         first_image = recipe["images"][0]
         if first_image.get("image_data_base64"):
-            st.image(base64.b64decode(first_image["image_data_base64"]), width="stretch")
-            return
-        image_path = Path(first_image["file_path"])
-        if image_path.exists():
-            st.image(str(image_path), width="stretch")
-            return
+            try:
+                st.image(base64.b64decode(first_image["image_data_base64"]), width="stretch")
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        image_path_value = str(first_image.get("file_path") or "").strip()
+        if image_path_value:
+            image_path = Path(image_path_value)
+            if image_path.exists():
+                st.image(str(image_path), width="stretch")
+                return
     st.markdown(f'<div class="recipe-thumb">{key}</div>', unsafe_allow_html=True)
 
 
@@ -623,27 +678,34 @@ def render_recipe_card(recipe: dict, button_key: str, emoji: str = "\U0001F372")
     st.markdown('<div class="recipe-card">', unsafe_allow_html=True)
     recipe_image_or_placeholder(recipe, emoji)
     st.markdown('<div class="recipe-body">', unsafe_allow_html=True)
-    st.markdown(f'<p class="recipe-title">{recipe["name"]}</p>', unsafe_allow_html=True)
+    st.markdown(f'<p class="recipe-title">{esc(recipe["name"])}</p>', unsafe_allow_html=True)
     st.markdown(
-        f'<p class="recipe-soft">{recipe["category"] or "Sin categoria"} | {recipe["prep_time_minutes"] or 0} min</p>',
+        f'<p class="recipe-soft">{esc(recipe["category"] or "Sin categoria")} | {esc(recipe["prep_time_minutes"] or 0)} min</p>',
         unsafe_allow_html=True,
     )
     if recipe["favorite"]:
         st.markdown('<span class="mini-chip">Favorita</span>', unsafe_allow_html=True)
-    st.markdown(f'<span class="mini-chip">{recipe["difficulty"]}</span>', unsafe_allow_html=True)
-    if st.button("Abrir", key=button_key):
-        open_recipe_detail(recipe["id"])
-        st.rerun()
+    st.markdown(f'<span class="mini-chip">{esc(recipe["difficulty"])}</span>', unsafe_allow_html=True)
+    action_cols = st.columns([1.5, 1])
+    with action_cols[0]:
+        if st.button("Abrir", key=button_key, width="stretch"):
+            open_recipe_detail(recipe["id"])
+            st.rerun()
+    with action_cols[1]:
+        favorite_help = "Quitar de favoritas" if recipe["favorite"] else "Marcar como favorita"
+        if st.button(
+            "\u2665" if recipe["favorite"] else "\u2661",
+            key=f"fav_{button_key}",
+            help=favorite_help,
+            width="stretch",
+        ):
+            set_favorite(recipe["id"], not recipe["favorite"])
+            st.rerun()
     st.markdown("</div></div>", unsafe_allow_html=True)
 
 
 def build_full_recipe_list() -> list[dict]:
-    recipes = []
-    for summary in list_recipes():
-        full_recipe = get_recipe(summary["id"])
-        if full_recipe:
-            recipes.append(full_recipe)
-    return recipes
+    return list_recipes_with_details()
 
 
 def render_home(recipes: list[dict], favorites: list[dict]) -> None:
@@ -666,34 +728,29 @@ def render_home(recipes: list[dict], favorites: list[dict]) -> None:
         st.form_submit_button("Filtrar")
     st.markdown("</div>", unsafe_allow_html=True)
 
-    icons = [
-        ("\U0001F951", "Aguacate"),
-        ("\U0001F95A", "Huevo"),
-        ("\U0001F969", "Carne"),
-        ("\U0001F96C", "Verdura"),
-        ("\U0001F35A", "Arroz"),
-    ]
-    cols = st.columns(5)
-    for index, (emoji, label) in enumerate(icons):
-        with cols[index]:
-            st.markdown(
-                f"""
-                <div class="category-chip">
-                    <div class="category-circle">{emoji}</div>
-                    <div class="category-text">{label}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+    quick_filters = {
+        "\U0001F951 Aguacate": "aguacate",
+        "\U0001F95A Huevo": "huevo",
+        "\U0001F969 Carne": "carne",
+        "\U0001F96C Verdura": "verdura",
+        "\U0001F35A Arroz": "arroz",
+    }
+    chosen_filter = st.pills(
+        "Atajos",
+        list(quick_filters),
+        key="quick_filter",
+        label_visibility="collapsed",
+    )
+    quick_term = quick_filters.get(chosen_filter, "")
 
-    search_key = st.session_state.home_search.strip().lower()
+    search_key = st.session_state.home_search.strip().lower() or quick_term
     filtered = recipes
     if search_key:
         filtered = [
             recipe
             for recipe in recipes
             if search_key in recipe["name"].lower()
-            or search_key in recipe["description"].lower()
+            or search_key in (recipe["description"] or "").lower()
             or any(search_key in ingredient["ingredient_name"].lower() for ingredient in recipe["ingredients"])
         ]
     if not recipes:
@@ -718,7 +775,9 @@ def render_home(recipes: list[dict], favorites: list[dict]) -> None:
 
     st.markdown('<p class="section-title">Favoritas</p>', unsafe_allow_html=True)
     community_cols = st.columns(2)
-    community_recipes = favorites[:2] if favorites else filtered[:2]
+    filtered_ids = {recipe["id"] for recipe in filtered}
+    matching_favorites = [recipe for recipe in favorites if recipe["id"] in filtered_ids]
+    community_recipes = matching_favorites[:2] if matching_favorites else filtered[:2]
     for index, recipe in enumerate(community_recipes):
         with community_cols[index % 2]:
             render_recipe_card(recipe, f"home_community_{recipe['id']}", "\U0001F957")
@@ -741,21 +800,26 @@ def render_detail(recipe: dict) -> None:
 
     st.markdown('<div class="detail-hero">', unsafe_allow_html=True)
     recipe_image_or_placeholder(recipe, "\U0001F37D")
-    st.markdown(f'<p class="detail-title">{recipe["name"]}</p>', unsafe_allow_html=True)
+    st.markdown(f'<p class="detail-title">{esc(recipe["name"])}</p>', unsafe_allow_html=True)
     if recipe["description"]:
         st.caption(recipe["description"])
     st.markdown(
         f"""
         <div class="stats-row">
             <div class="stat-pill"><strong>{len(recipe["ingredients"])}</strong><span>Ingredientes</span></div>
-            <div class="stat-pill"><strong>{recipe["difficulty"]}</strong><span>Dificultad</span></div>
-            <div class="stat-pill"><strong>{recipe["prep_time_minutes"] or 0} min</strong><span>Tiempo</span></div>
-            <div class="stat-pill"><strong>{recipe["servings"] or 0}</strong><span>Porciones</span></div>
+            <div class="stat-pill"><strong>{esc(recipe["difficulty"])}</strong><span>Dificultad</span></div>
+            <div class="stat-pill"><strong>{esc(recipe["prep_time_minutes"] or 0)} min</strong><span>Tiempo</span></div>
+            <div class="stat-pill"><strong>{esc(recipe["servings"] or 0)}</strong><span>Porciones</span></div>
         </div>
         """,
         unsafe_allow_html=True,
     )
     st.markdown("</div>", unsafe_allow_html=True)
+
+    favorite_label = "Quitar de favoritas" if recipe["favorite"] else "Marcar como favorita"
+    if st.button(favorite_label, key=f"detail_fav_{recipe['id']}", width="stretch"):
+        set_favorite(recipe["id"], not recipe["favorite"])
+        st.rerun()
 
     st.radio(
         "Detalle",
@@ -771,8 +835,8 @@ def render_detail(recipe: dict) -> None:
             st.markdown(
                 f"""
                 <div class="ingredient-card">
-                    <strong>{ingredient["ingredient_name"]}</strong><br>
-                    <span class="recipe-soft">{amount}</span>
+                    <strong>{esc(ingredient["ingredient_name"])}</strong><br>
+                    <span class="recipe-soft">{esc(amount)}</span>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -782,15 +846,15 @@ def render_detail(recipe: dict) -> None:
             st.markdown(
                 f"""
                 <div class="step-card">
-                    <span class="step-number">{step["step_number"]}</span>
-                    {step["instruction"]}
+                    <span class="step-number">{esc(step["step_number"])}</span>
+                    {esc_multiline(step["instruction"])}
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
     else:
         if recipe["notes"]:
-            st.markdown(f'<div class="ingredient-card">{recipe["notes"]}</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="ingredient-card">{esc_multiline(recipe["notes"])}</div>', unsafe_allow_html=True)
         else:
             st.info("Esta receta aun no tiene consejos extra.")
 
@@ -813,43 +877,21 @@ def render_add() -> None:
             reset_new_recipe_form()
             set_flash_message("La receta se guardo correctamente.")
             st.rerun()
-        except Exception as exc:
+        except ValueError as exc:
             st.error(str(exc))
+        except Exception:  # noqa: BLE001
+            st.error("No se pudo guardar la receta. Intenta de nuevo en unos segundos.")
     if clear_recipe:
         reset_new_recipe_form()
         st.rerun()
 
 
-def render_search() -> None:
-    st.markdown('<p class="section-title">Buscar recetas</p>', unsafe_allow_html=True)
-    with st.form("search_form", clear_on_submit=False):
-        st.text_input("Buscar por nombre o ingrediente", key="search_term", placeholder="Sopa, pollo, arroz...")
-        st.selectbox("Categoria", ["Todas"] + get_categories(), key="search_category")
-        st.checkbox("Solo favoritas", key="search_only_favorites")
-        st.form_submit_button("Buscar recetas")
-    search_term = st.session_state.get("search_term", "")
-    category = st.session_state.get("search_category", "Todas")
-    only_favorites = st.session_state.get("search_only_favorites", False)
-    results = list_recipes(search_term, category)
-    if only_favorites:
-        results = [recipe for recipe in results if recipe["favorite"]]
-    full_results = [get_recipe(recipe["id"]) for recipe in results]
-    full_results = [recipe for recipe in full_results if recipe]
-    if not full_results:
-        st.info("No encontramos recetas con esos filtros.")
-        return
-    cols = st.columns(2)
-    for index, recipe in enumerate(full_results):
-        with cols[index % 2]:
-            render_recipe_card(recipe, f"search_{recipe['id']}", "\U0001F35B")
-
-
-def render_pantry() -> None:
+def render_pantry(recipes: list[dict], known_ingredients: list[str]) -> None:
     st.markdown('<p class="section-title">Mi cocina</p>', unsafe_allow_html=True)
     with st.form("pantry_form", clear_on_submit=False):
         st.multiselect(
             "Ingredientes que ya tienes",
-            get_all_known_ingredients(),
+            known_ingredients,
             key="pantry_known_ingredients",
             placeholder="Selecciona o escribe ingredientes",
         )
@@ -870,28 +912,38 @@ def render_pantry() -> None:
     if not pantry_items:
         st.info("Agrega ingredientes para ver sugerencias.")
         return
-    suggestions = get_pantry_suggestions(pantry_items)
+    suggestions = get_pantry_suggestions(pantry_items, recipes)
     if not suggestions:
         st.warning("Aun no encontramos recetas con esos ingredientes.")
         return
     for suggestion in suggestions:
         recipe = suggestion["recipe"]
         render_recipe_card(recipe, f'pantry_{recipe["id"]}', "\U0001F9FA")
+        st.progress(
+            min(suggestion["match_percentage"], 100) / 100,
+            text=(
+                f'{suggestion["matched_ingredients"]} de '
+                f'{suggestion["total_ingredients"]} ingredientes'
+            ),
+        )
         if suggestion["can_make_now"]:
             st.success("Puedes prepararla con lo que tienes.")
         else:
             st.caption("Te falta: " + ", ".join(suggestion["missing_ingredients"]))
 
 
-def render_manage() -> None:
+def render_manage(recipes: list[dict]) -> None:
     st.markdown('<p class="section-title">Editar recetas</p>', unsafe_allow_html=True)
     show_flash_message()
-    options = {recipe["name"]: recipe["id"] for recipe in list_recipes()}
+    options = {recipe["name"]: recipe["id"] for recipe in recipes}
     selected_name = st.selectbox("Selecciona una receta", [""] + list(options.keys()))
     if not selected_name:
         st.info("Elige una receta para editarla.")
         return
-    selected_recipe = get_recipe(options[selected_name])
+    selected_recipe = next(
+        (recipe for recipe in recipes if int(recipe["id"]) == int(options[selected_name])),
+        None,
+    )
     if not selected_recipe:
         return
     edit_prefix = f'edit_{selected_recipe["id"]}'
@@ -905,9 +957,15 @@ def render_manage() -> None:
             update_recipe(selected_recipe["id"], payload, new_images, replace_images=replace_images)
             set_flash_message("La receta se actualizo correctamente.")
             st.rerun()
-        except Exception as exc:
+        except ValueError as exc:
             st.error(str(exc))
-    if st.button("Eliminar receta", key="delete_recipe_button"):
+        except Exception:  # noqa: BLE001
+            st.error("No se pudieron guardar los cambios. Intenta de nuevo en unos segundos.")
+    confirm_delete = st.checkbox(
+        f'Eliminar definitivamente "{selected_name}"',
+        key=f"{edit_prefix}_confirm_delete",
+    )
+    if st.button("Eliminar receta", key="delete_recipe_button", disabled=not confirm_delete):
         delete_recipe(selected_recipe["id"])
         set_flash_message("La receta fue eliminada.", "warning")
         st.rerun()
@@ -922,12 +980,40 @@ def render_share() -> None:
         st.write("3. Selecciona este proyecto y agrega el secreto DATABASE_URL.")
         st.write("4. Publica y usa el enlace generado.")
 
+    st.markdown('<p class="section-title">Respaldo</p>', unsafe_allow_html=True)
+    st.write("Descarga una copia de todas tus recetas y sus fotos en un solo archivo.")
+    if st.button("Preparar respaldo", key="prepare_backup"):
+        with st.spinner("Preparando el archivo..."):
+            st.session_state.backup_bytes = build_backup_zip()
+        st.session_state.backup_name = f"recetario_{datetime.now():%Y%m%d_%H%M}.zip"
+    backup = st.session_state.get("backup_bytes")
+    if backup:
+        st.download_button(
+            "Descargar respaldo (.zip)",
+            data=backup,
+            file_name=st.session_state.get("backup_name", "recetario.zip"),
+            mime="application/zip",
+            key="download_backup",
+            width="stretch",
+        )
+        size_kb = len(backup) / 1024
+        st.caption(f"{size_kb / 1024:.1f} MB" if size_kb >= 1024 else f"{size_kb:.0f} KB")
+
 
 ensure_state()
 apply_theme(st.session_state.theme)
 
+if st.session_state.get("thumbs_checked") != "done":
+    # Migracion perezosa: crea miniaturas de fotos viejas de a pocas por recarga.
+    if backfill_image_thumbs(limit=3) == 0:
+        st.session_state.thumbs_checked = "done"
+
 full_recipes = build_full_recipe_list()
 favorite_recipes = [recipe for recipe in full_recipes if recipe["favorite"]]
+known_ingredients = sorted(
+    {ingredient["ingredient_name"] for recipe in full_recipes for ingredient in recipe["ingredients"]},
+    key=str.lower,
+)
 selected_recipe = get_recipe(st.session_state.selected_recipe_id) if st.session_state.selected_recipe_id else None
 
 st.markdown('<div class="phone-shell">', unsafe_allow_html=True)
@@ -936,8 +1022,13 @@ top_theme_col, top_stats_col = st.columns([2, 3])
 with top_theme_col:
     st.radio("Tema", ["Claro", "Oscuro"], key="theme", horizontal=True, label_visibility="collapsed")
 with top_stats_col:
-    stats = get_dashboard_stats()
-    st.caption(f'{stats["recipes"]} recetas | {stats["favorites"]} favoritas | {stats["ingredients"]} ingredientes')
+    ingredient_count = len(
+        {ingredient["ingredient_key"] for recipe in full_recipes for ingredient in recipe["ingredients"]}
+    )
+    st.caption(
+        f'{len(full_recipes)} recetas | {len(favorite_recipes)} favoritas | '
+        f"{ingredient_count} ingredientes"
+    )
 
 if st.session_state.pending_section:
     st.session_state.current_section = st.session_state.pending_section
@@ -963,11 +1054,11 @@ if active_section == "Detalle":
 elif active_section == "Recetas":
     render_home(full_recipes, favorite_recipes)
 elif active_section == "Mi cocina":
-    render_pantry()
+    render_pantry(full_recipes, known_ingredients)
 elif active_section == "Agregar":
     render_add()
 elif active_section == "Administrar":
-    render_manage()
+    render_manage(full_recipes)
 else:
     render_share()
 

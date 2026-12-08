@@ -1,14 +1,78 @@
 from __future__ import annotations
 
 import base64
+import io
 from dataclasses import dataclass
-from mimetypes import guess_type
 from pathlib import Path
 from typing import Iterable
 
-from sqlalchemy import exc, text
+from PIL import Image, ImageOps
+from sqlalchemy import bindparam, exc, text
 
-from recipe_app.db import get_connection, is_postgres
+from recipe_app.db import IMAGES_DIR, get_connection, is_postgres
+
+
+IMAGE_MAX_BYTES = 4 * 1024 * 1024
+IMAGE_ALLOWED_MIME = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+IMAGE_FULL_MAX_SIDE = 1600
+IMAGE_THUMB_MAX_SIDE = 480
+IMAGE_FULL_QUALITY = 82
+IMAGE_THUMB_QUALITY = 70
+
+
+def _sniff_image_mime(data: bytes) -> str:
+    """Detecta el tipo real por los primeros bytes, no por la extension."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+def _optimize_image(data: bytes) -> tuple[bytes, bytes]:
+    """Reduce la foto y crea una miniatura, en WebP.
+
+    Devuelve (imagen_completa, miniatura). La imagen original no se guarda,
+    pero se conserva su contenido visible con mucha menos peso.
+    """
+    try:
+        with Image.open(io.BytesIO(data)) as opened:
+            image = ImageOps.exif_transpose(opened)
+            if image.mode not in ("RGB", "RGBA", "L"):
+                image = image.convert("RGBA")
+            full = image.copy()
+            full.thumbnail((IMAGE_FULL_MAX_SIDE, IMAGE_FULL_MAX_SIDE), Image.LANCZOS)
+            thumb = image.copy()
+            thumb.thumbnail((IMAGE_THUMB_MAX_SIDE, IMAGE_THUMB_MAX_SIDE), Image.LANCZOS)
+            full_buffer = io.BytesIO()
+            full.save(full_buffer, format="WEBP", quality=IMAGE_FULL_QUALITY, method=4)
+            thumb_buffer = io.BytesIO()
+            thumb.save(thumb_buffer, format="WEBP", quality=IMAGE_THUMB_QUALITY, method=4)
+    except Exception as error:  # noqa: BLE001
+        raise ValueError("No se pudo procesar la imagen. Prueba con otra foto.") from error
+    return full_buffer.getvalue(), thumb_buffer.getvalue()
+
+
+
+def _safe_unlink(file_path: str) -> None:
+    """Borra un archivo solo si esta dentro de data/images."""
+    raw = str(file_path or "").strip()
+    if not raw:
+        return
+    try:
+        path = Path(raw).resolve()
+        images_dir = IMAGES_DIR.resolve()
+    except OSError:
+        return
+    if images_dir not in path.parents:
+        return
+    if path.is_file():
+        path.unlink()
+
 
 
 @dataclass
@@ -67,24 +131,30 @@ def validate_payload(payload: RecipePayload) -> None:
         raise ValueError("Agrega al menos un paso de preparacion.")
 
 
-def detect_mime_type(uploaded_file) -> str:
-    mime_type = str(getattr(uploaded_file, "type", "") or "").strip()
-    if mime_type:
-        return mime_type
-    guessed_type = guess_type(uploaded_file.name)[0]
-    return guessed_type or "application/octet-stream"
-
-
 def save_uploaded_images(uploaded_files: Iterable) -> list[dict[str, str]]:
     saved_images: list[dict[str, str]] = []
     for uploaded_file in uploaded_files or []:
         image_bytes = bytes(uploaded_file.getbuffer())
+        name = str(getattr(uploaded_file, "name", "imagen") or "imagen")
+        if not image_bytes:
+            raise ValueError(f'El archivo "{name}" esta vacio.')
+        if len(image_bytes) > IMAGE_MAX_BYTES:
+            raise ValueError(
+                f'La imagen "{name}" pesa mas de 4 MB. Reduce su tamano antes de subirla.'
+            )
+        mime_type = _sniff_image_mime(image_bytes)
+        if mime_type not in IMAGE_ALLOWED_MIME:
+            raise ValueError(
+                f'El archivo "{name}" no es una imagen PNG, JPG, WEBP o GIF valida.'
+            )
+        full_bytes, thumb_bytes = _optimize_image(image_bytes)
         saved_images.append(
             {
                 "file_path": "",
-                "original_name": uploaded_file.name,
-                "mime_type": detect_mime_type(uploaded_file),
-                "image_data_base64": base64.b64encode(image_bytes).decode("ascii"),
+                "original_name": name,
+                "mime_type": "image/webp",
+                "image_data_base64": base64.b64encode(full_bytes).decode("ascii"),
+                "thumb_data_base64": base64.b64encode(thumb_bytes).decode("ascii"),
             }
         )
     return saved_images
@@ -92,12 +162,57 @@ def save_uploaded_images(uploaded_files: Iterable) -> list[dict[str, str]]:
 
 def cleanup_saved_images(saved_images: Iterable[dict[str, str]]) -> None:
     for image in saved_images:
-        file_path = str(image.get("file_path", "") or "").strip()
-        if not file_path:
+        _safe_unlink(str(image.get("file_path", "") or ""))
+
+
+def backfill_image_thumbs(limit: int = 25) -> int:
+    """Crea miniaturas para las fotos que se guardaron antes de existir la columna.
+
+    Solo escribe en thumb_data_base64. Nunca borra ni modifica la foto original.
+    """
+    with get_connection() as connection:
+        rows = connection.execute(
+            text(
+                """
+                SELECT id, image_data_base64
+                FROM recipe_images
+                WHERE COALESCE(thumb_data_base64, '') = ''
+                  AND COALESCE(image_data_base64, '') <> ''
+                ORDER BY id ASC
+                LIMIT :limit
+                """
+            ),
+            {"limit": limit},
+        ).fetchall()
+
+    updated = 0
+    for row in rows:
+        image = row_to_dict(row)
+        try:
+            _, thumb = _optimize_image(base64.b64decode(image["image_data_base64"]))
+        except Exception:  # noqa: BLE001
             continue
-        image_path = Path(file_path)
-        if image_path.exists() and image_path.is_file():
-            image_path.unlink()
+        with get_connection() as connection:
+            connection.execute(
+                text("UPDATE recipe_images SET thumb_data_base64 = :thumb WHERE id = :image_id"),
+                {
+                    "thumb": base64.b64encode(thumb).decode("ascii"),
+                    "image_id": image["id"],
+                },
+            )
+        updated += 1
+    return updated
+
+
+def set_favorite(recipe_id: int, favorite: bool) -> None:
+    with get_connection() as connection:
+        connection.execute(
+            text("UPDATE recipes SET favorite = :favorite WHERE id = :recipe_id"),
+            {
+                "favorite": favorite if is_postgres() else int(favorite),
+                "recipe_id": recipe_id,
+            },
+        )
 
 
 def create_recipe(payload: RecipePayload, uploaded_files: Iterable | None = None) -> int:
@@ -171,10 +286,12 @@ def create_recipe(payload: RecipePayload, uploaded_files: Iterable | None = None
                     text(
                         """
                         INSERT INTO recipe_images (
-                            recipe_id, file_path, original_name, mime_type, image_data_base64
+                            recipe_id, file_path, original_name, mime_type,
+                            image_data_base64, thumb_data_base64
                         )
                         VALUES (
-                            :recipe_id, :file_path, :original_name, :mime_type, :image_data_base64
+                            :recipe_id, :file_path, :original_name, :mime_type,
+                            :image_data_base64, :thumb_data_base64
                         )
                         """
                     ),
@@ -185,6 +302,7 @@ def create_recipe(payload: RecipePayload, uploaded_files: Iterable | None = None
                             "original_name": image["original_name"],
                             "mime_type": image["mime_type"],
                             "image_data_base64": image["image_data_base64"],
+                            "thumb_data_base64": image["thumb_data_base64"],
                         }
                         for image in image_rows
                     ],
@@ -281,22 +399,19 @@ def update_recipe(
                 )
                 connection.execute(text("DELETE FROM recipe_images WHERE recipe_id = :recipe_id"), {"recipe_id": recipe_id})
                 for image in old_images:
-                    file_path = str(image.get("file_path", "") or "").strip()
-                    if not file_path:
-                        continue
-                    image_path = Path(file_path)
-                    if image_path.exists() and image_path.is_file():
-                        image_path.unlink()
+                    _safe_unlink(str(image.get("file_path", "") or ""))
 
             if image_rows:
                 connection.execute(
                     text(
                         """
                         INSERT INTO recipe_images (
-                            recipe_id, file_path, original_name, mime_type, image_data_base64
+                            recipe_id, file_path, original_name, mime_type,
+                            image_data_base64, thumb_data_base64
                         )
                         VALUES (
-                            :recipe_id, :file_path, :original_name, :mime_type, :image_data_base64
+                            :recipe_id, :file_path, :original_name, :mime_type,
+                            :image_data_base64, :thumb_data_base64
                         )
                         """
                     ),
@@ -307,6 +422,7 @@ def update_recipe(
                             "original_name": image["original_name"],
                             "mime_type": image["mime_type"],
                             "image_data_base64": image["image_data_base64"],
+                            "thumb_data_base64": image["thumb_data_base64"],
                         }
                         for image in image_rows
                     ],
@@ -324,15 +440,19 @@ def delete_recipe(recipe_id: int) -> None:
                 {"recipe_id": recipe_id},
             ).fetchall()
         )
+        # Borrado explicito de los hijos: no depende de que la base tenga
+        # activado ON DELETE CASCADE (SQLite lo ignora por defecto).
+        connection.execute(text("DELETE FROM recipe_images WHERE recipe_id = :recipe_id"), {"recipe_id": recipe_id})
+        connection.execute(text("DELETE FROM recipe_ingredients WHERE recipe_id = :recipe_id"), {"recipe_id": recipe_id})
+        connection.execute(text("DELETE FROM recipe_steps WHERE recipe_id = :recipe_id"), {"recipe_id": recipe_id})
         connection.execute(text("DELETE FROM recipes WHERE id = :recipe_id"), {"recipe_id": recipe_id})
 
     for image in image_rows:
-        file_path = str(image.get("file_path", "") or "").strip()
-        if not file_path:
-            continue
-        image_path = Path(file_path)
-        if image_path.exists() and image_path.is_file():
-            image_path.unlink()
+        _safe_unlink(str(image.get("file_path", "") or ""))
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def list_recipes(search_term: str = "", category: str = "") -> list[dict]:
@@ -340,8 +460,11 @@ def list_recipes(search_term: str = "", category: str = "") -> list[dict]:
     params: dict[str, str] = {}
 
     if search_term.strip():
-        filters.append("(LOWER(r.name) LIKE :wildcard OR LOWER(COALESCE(ri.ingredient_name, '')) LIKE :wildcard)")
-        params["wildcard"] = f"%{search_term.strip().lower()}%"
+        filters.append(
+            "(LOWER(r.name) LIKE :wildcard ESCAPE '\\' "
+            "OR LOWER(COALESCE(ri.ingredient_name, '')) LIKE :wildcard ESCAPE '\\')"
+        )
+        params["wildcard"] = f"%{_like_escape(search_term.strip().lower())}%"
 
     if category.strip() and category.strip() != "Todas":
         filters.append("r.category = :category")
@@ -373,6 +496,120 @@ def list_recipes(search_term: str = "", category: str = "") -> list[dict]:
             params,
         ).fetchall()
     return rows_to_dicts(rows)
+
+
+def list_recipes_with_details(search_term: str = "", category: str = "") -> list[dict]:
+    """Recetas con ingredientes, pasos e imagen principal en 5 consultas fijas.
+
+    Evita el patron N+1 (una consulta extra por receta) que hacia lenta la app
+    y multiplicaba el trafico a la base de datos en la nube.
+    """
+    summaries = list_recipes(search_term, category)
+    if not summaries:
+        return []
+
+    recipe_ids = [int(recipe["id"]) for recipe in summaries]
+    id_params = {"recipe_ids": recipe_ids}
+
+    with get_connection() as connection:
+        ingredient_rows = connection.execute(
+            text(
+                """
+                SELECT recipe_id, ingredient_name, ingredient_key, quantity
+                FROM recipe_ingredients
+                WHERE recipe_id IN :recipe_ids
+                ORDER BY ingredient_name ASC
+                """
+            ).bindparams(bindparam("recipe_ids", expanding=True)),
+            id_params,
+        ).fetchall()
+        step_rows = connection.execute(
+            text(
+                """
+                SELECT recipe_id, step_number, instruction
+                FROM recipe_steps
+                WHERE recipe_id IN :recipe_ids
+                ORDER BY step_number ASC
+                """
+            ).bindparams(bindparam("recipe_ids", expanding=True)),
+            id_params,
+        ).fetchall()
+        image_rows = connection.execute(
+            text(
+                """
+                SELECT id, recipe_id, file_path, original_name, mime_type
+                FROM recipe_images
+                WHERE recipe_id IN :recipe_ids
+                ORDER BY id ASC
+                """
+            ).bindparams(bindparam("recipe_ids", expanding=True)),
+            id_params,
+        ).fetchall()
+
+        first_image_by_recipe: dict[int, dict] = {}
+        for row in image_rows:
+            image = row_to_dict(row)
+            first_image_by_recipe.setdefault(int(image["recipe_id"]), image)
+
+        image_data: dict[int, str] = {}
+        first_image_ids = [int(image["id"]) for image in first_image_by_recipe.values()]
+        if first_image_ids:
+            for row in connection.execute(
+                text(
+                    """
+                    SELECT id,
+                           CASE WHEN COALESCE(thumb_data_base64, '') <> ''
+                                THEN thumb_data_base64
+                                ELSE COALESCE(image_data_base64, '')
+                           END AS preview_data
+                    FROM recipe_images
+                    WHERE id IN :image_ids
+                    """
+                ).bindparams(bindparam("image_ids", expanding=True)),
+                {"image_ids": first_image_ids},
+            ):
+                data = row_to_dict(row)
+                image_data[int(data["id"])] = data["preview_data"] or ""
+
+    ingredients_by_recipe: dict[int, list[dict]] = {}
+    for row in ingredient_rows:
+        item = row_to_dict(row)
+        ingredients_by_recipe.setdefault(int(item["recipe_id"]), []).append(
+            {
+                "ingredient_name": item["ingredient_name"],
+                "ingredient_key": item["ingredient_key"],
+                "quantity": item["quantity"],
+            }
+        )
+
+    steps_by_recipe: dict[int, list[dict]] = {}
+    for row in step_rows:
+        item = row_to_dict(row)
+        steps_by_recipe.setdefault(int(item["recipe_id"]), []).append(
+            {"step_number": item["step_number"], "instruction": item["instruction"]}
+        )
+
+    detailed_recipes: list[dict] = []
+    for summary in summaries:
+        recipe_id = int(summary["id"])
+        recipe = dict(summary)
+        recipe["ingredients"] = ingredients_by_recipe.get(recipe_id, [])
+        recipe["steps"] = steps_by_recipe.get(recipe_id, [])
+        first_image = first_image_by_recipe.get(recipe_id)
+        if first_image:
+            recipe["images"] = [
+                {
+                    "id": first_image["id"],
+                    "file_path": first_image["file_path"],
+                    "original_name": first_image["original_name"],
+                    "mime_type": first_image["mime_type"],
+                    "image_data_base64": image_data.get(int(first_image["id"]), ""),
+                }
+            ]
+        else:
+            recipe["images"] = []
+        detailed_recipes.append(recipe)
+    return detailed_recipes
 
 
 def get_recipe(recipe_id: int) -> dict | None:
@@ -416,7 +653,8 @@ def get_recipe(recipe_id: int) -> dict | None:
         images = connection.execute(
             text(
                 """
-                SELECT id, file_path, original_name, mime_type, image_data_base64
+                SELECT id, file_path, original_name, mime_type,
+                       image_data_base64, thumb_data_base64
                 FROM recipe_images
                 WHERE recipe_id = :recipe_id
                 ORDER BY id ASC
@@ -478,15 +716,53 @@ def get_dashboard_stats() -> dict[str, int]:
     }
 
 
-def get_pantry_suggestions(pantry_items: Iterable[str]) -> list[dict]:
+def build_backup_zip() -> bytes:
+    """Empaqueta todas las recetas y sus fotos en un ZIP descargable."""
+    import json
+    import re
+    import zipfile
+
+    buffer = io.BytesIO()
+    payload: dict = {"version": 1, "recetas": []}
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for summary in list_recipes():
+            recipe = get_recipe(int(summary["id"]))
+            if not recipe:
+                continue
+            image_files = []
+            for index, image in enumerate(recipe["images"], start=1):
+                raw = image.get("image_data_base64") or ""
+                if not raw:
+                    continue
+                try:
+                    image_bytes = base64.b64decode(raw)
+                except Exception:  # noqa: BLE001
+                    continue
+                safe_name = re.sub(
+                    r"[^A-Za-z0-9._-]+",
+                    "_",
+                    str(image.get("original_name") or f"foto{index}.webp"),
+                )
+                member = f"fotos/{recipe['id']}_{index}_{safe_name}"
+                archive.writestr(member, image_bytes)
+                image_files.append(member)
+            stored = dict(recipe)
+            stored.pop("images", None)
+            stored["archivos_de_fotos"] = image_files
+            payload["recetas"].append(stored)
+        archive.writestr(
+            "recetas.json",
+            json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+        )
+    return buffer.getvalue()
+
+
+def get_pantry_suggestions(pantry_items: Iterable[str], recipes: list[dict] | None = None) -> list[dict]:
     pantry_keys = {normalize_text(item) for item in pantry_items if normalize_text(item)}
     suggestions: list[dict] = []
 
-    for recipe in list_recipes():
-        full_recipe = get_recipe(recipe["id"])
-        if not full_recipe:
-            continue
-
+    full_recipes = recipes if recipes is not None else list_recipes_with_details()
+    for full_recipe in full_recipes:
         ingredient_keys = {ingredient["ingredient_key"] for ingredient in full_recipe["ingredients"]}
         total = len(ingredient_keys)
         matched = len(ingredient_keys & pantry_keys)
