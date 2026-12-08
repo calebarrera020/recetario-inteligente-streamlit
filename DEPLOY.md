@@ -50,10 +50,20 @@ DATABASE_URL = "postgresql+psycopg://usuario:password@host/dbname?sslmode=requir
 Streamlit te entregara una URL privada similar a:
 
 ```text
-https://tu-app.streamlit.app
+https://recetario-cocina-caleb.streamlit.app
 ```
 
-Esa direccion se puede abrir desde cualquier movil con internet, y como la app estara en privado solo las personas autorizadas podran entrar.
+Esa direccion se puede abrir desde cualquier movil con internet, y como la app esta en privado solo las personas autorizadas podran entrar.
+
+## Tu app ya esta publicada
+
+```text
+https://recetario-cocina-caleb.streamlit.app
+```
+
+- Es privada: sin iniciar sesion solo se ve el aviso de Streamlit. No es un error.
+- Para comprobar un cambio, abre la URL con tu correo autorizado.
+- Cada `push` a la rama `main` hace que Streamlit vuelva a desplegar la app por su cuenta.
 
 ## Nota importante sobre las fotos
 

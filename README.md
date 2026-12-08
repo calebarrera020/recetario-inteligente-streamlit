@@ -2,6 +2,8 @@
 
 Proyecto en Python para guardar recetas de cocina con imagenes, buscador, sugerencias basadas en ingredientes disponibles y modo claro/oscuro.
 
+App publicada (privada, solo por invitacion): https://recetario-cocina-caleb.streamlit.app
+
 ## Funciones incluidas
 
 - Guardar recetas con nombre, descripcion, categoria, dificultad, tiempo y porciones.
